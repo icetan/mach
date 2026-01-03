@@ -135,6 +135,8 @@ pub const Graph = struct {
 
     /// Flag to signal the processing thread to stop
     should_stop: std.atomic.Value(bool) = .init(false),
+    /// Flag to signal the processing thread to sleep
+    should_pause: std.atomic.Value(u32) = .init(0),
 
     /// Initialize the graph with the given pre-allocated space for nodes and operations.
     ///
@@ -208,6 +210,19 @@ pub const Graph = struct {
     /// The thread that runs continuously in the background to process queue submissions.
     fn processThread(graph: *Graph, allocator: std.mem.Allocator) void {
         while (!graph.should_stop.load(.acquire)) {
+            // Pause processing every time and wait for someone to read/write
+            // to the queue so as not to busy wait in this loop
+            graph.should_pause.store(1, .release);
+
+            // NOTE: the Futex might wake here so to be sure we could add a while
+            // but it also doesn't matter if we do some extra processing so I will
+            // leave the extra while loop out, see example code:
+            //
+            //     while (graph.should_puase.load(.acquire) == 1) { /* Futex wait here */ }
+
+            // Wait until the pause signal is reset
+            std.Thread.Futex.wait(&graph.should_pause, 1);
+
             // Process the entire queue
             while (graph.queue.pop()) |op| graph.processOp(allocator, op);
             std.Thread.yield() catch {};
@@ -320,6 +335,7 @@ pub const Graph = struct {
             .parent_id = parent_id,
             .child_id = child_id,
         } });
+        graph.resumeProcessing();
     }
 
     pub fn removeChild(graph: *Graph, allocator: std.mem.Allocator, parent_id: u64, child_id: u64) Error!void {
@@ -328,6 +344,7 @@ pub const Graph = struct {
             .parent_id = parent_id,
             .child_id = child_id,
         } });
+        graph.resumeProcessing();
     }
 
     pub fn setParent(graph: *Graph, allocator: std.mem.Allocator, child_id: u64, parent_id: u64) Error!void {
@@ -337,12 +354,28 @@ pub const Graph = struct {
             .child_id = child_id,
             .parent_id = parent_id,
         } });
+        graph.resumeProcessing();
     }
 
     pub fn removeParent(graph: *Graph, allocator: std.mem.Allocator, child_id: u64) Error!void {
         try graph.queue.push(allocator, .{ .remove_parent = .{
             .child_id = child_id,
         } });
+        graph.resumeProcessing();
+    }
+
+    /// Resume thread that processes ops
+    fn resumeProcessing(graph: *Graph) void {
+        graph.should_pause.store(0, .release);
+        std.Thread.Futex.wake(&graph.should_pause, 1);
+    }
+
+    /// Resume thread that processes ops until done signal
+    fn resumeProcessingUntil(graph: *Graph, done: *std.atomic.Value(bool)) void {
+        while (!done.load(.acquire)) {
+            graph.resumeProcessing();
+            std.Thread.yield() catch {};
+        }
     }
 
     pub const Results = struct {
@@ -372,10 +405,7 @@ pub const Graph = struct {
             .err = &err,
             .done = &done,
         } });
-
-        while (!done.load(.acquire)) {
-            std.Thread.yield() catch {};
-        }
+        graph.resumeProcessingUntil(&done);
 
         if (err) |e| return e;
         return Results{
@@ -426,10 +456,7 @@ pub const Graph = struct {
             .result = &result,
             .done = &done,
         } });
-
-        while (!done.load(.acquire)) {
-            std.Thread.yield() catch {};
-        }
+        graph.resumeProcessingUntil(&done);
 
         return result;
     }
